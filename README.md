@@ -6,7 +6,7 @@ variables, or setec, with no third-party runtime dependencies. Requires Elixir
 
 ## Installation
 
-After publishing to Hex, add this dependency to `mix.exs`:
+Add this dependency to `mix.exs`:
 
 ```elixir
 {:secret_loader, "~> 0.1.0"}
@@ -66,12 +66,11 @@ so sibling settings are preserved. Missing optional secrets leave defaults alone
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `:as` | `:value` | Read a trimmed value, or return a verbatim `:path`. |
-| `:load_in` | `[:dev, :prod, :demo]` | Config environments in which to load. |
+| `:load_in` | `[:dev, :prod]` | Config environments in which to load. |
 | `:required_in` | `[]` | Environments in which a missing or empty secret raises. |
 
 `:required_in` only applies in environments included in `:load_in`. Include
-`:test` or custom environments explicitly when needed. The default preserves the
-original loader's behavior, including its `:demo` environment.
+`:test` or custom environments explicitly when needed.
 
 `load/1` must run during Config evaluation. Use `runtime.exs`, not compile-time
 `config.exs`, since dependencies may not yet be compiled there. Environments come
@@ -121,16 +120,16 @@ existing private directory when running outside systemd.
 
 ## Migrating from the inline loader
 
-1. Add the dependency and run `mix deps.get`. Before publication, use
-   `{:secret_loader, path: "../secret_loader"}` for local testing.
+1. Add the dependency and run `mix deps.get`.
 2. Remove the inline `defmodule SecretLoader ... end` from `config/runtime.exs`.
 3. Keep existing `SecretLoader.get_secret/2`, `SecretLoader.load/1`, and
    `SecretLoader.prefetch/1` calls. When migrating from the older loader, add
    `|> SecretLoader.prefetch()` before `Enum.each/2` if using setec.
+4. `:load_in` now defaults to `[:dev, :prod]`; pass `load_in: [:dev, :prod, :demo]`
+   to secrets that should also load in `:demo`.
 
-Source precedence, trimming, path mode, environment defaults, required-secret
-checks, and deep merging are unchanged. No files in the original application
-are changed by this extraction.
+Source precedence, trimming, path mode, setec names (without `SETEC_PREFIX`),
+required-secret checks, and deep merging are unchanged.
 
 ## Development and publishing
 
@@ -142,11 +141,9 @@ mix docs
 mix hex.build
 ```
 
-Before publishing, confirm the package name is available, confirm the MIT license
-and copyright attribution in `LICENSE`, and add your public repository URL to
-`:links` in `mix.exs`. Review the generated package and documentation, then run
-`mix hex.publish` with your Hex account. Nothing is published by `mix hex.build`.
+Review the package and documentation `mix hex.build` and `mix docs` produce,
+then publish with `mix hex.publish`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT; see `LICENSE`.

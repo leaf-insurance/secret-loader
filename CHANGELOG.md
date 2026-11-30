@@ -11,3 +11,4 @@
 - Read secrets from systemd credentials, `NAME_FILE`, or `NAME`, in that order.
 - Support returning file paths without reading secret contents.
 - Load nested runtime configuration with environment-specific loading and requirements.
+  `:load_in` defaults to `[:dev, :prod]`.

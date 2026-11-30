@@ -72,8 +72,8 @@ defmodule SecretLoader do
 
     * `:as` - `:value` (default) or `:path`, as in `get_secret/2`.
     * `:load_in` - Config environments in which to load the secret.
-      Defaults to `[:dev, :prod, :demo]` for compatibility with the original
-      loader. Set this explicitly to include `:test` or custom environments.
+      Defaults to `[:dev, :prod]`. Set this explicitly to include `:test` or
+      custom environments.
     * `:required_in` - Config environments in which a missing or empty secret
       raises an error. Defaults to `[]`. Only applies when the environment is
       also included in `:load_in`.
@@ -152,7 +152,7 @@ defmodule SecretLoader do
   defp normalize({_name, _app, _keys, _opts} = secret), do: secret
 
   defp options(opts) do
-    Keyword.validate!(opts, as: :value, load_in: [:dev, :prod, :demo], required_in: [])
+    Keyword.validate!(opts, as: :value, load_in: [:dev, :prod], required_in: [])
   end
 
   # Source discovery is mode-agnostic; `resolve/2` applies the mode once.

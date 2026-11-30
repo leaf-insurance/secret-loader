@@ -122,7 +122,7 @@ defmodule SecretLoaderTest do
       assert config[:example][:other] == true
     end
 
-    for env <- [:dev, :prod, :demo] do
+    for env <- [:dev, :prod] do
       test "loads by default in #{env}" do
         System.put_env(@name, "secret")
 
@@ -134,7 +134,7 @@ defmodule SecretLoaderTest do
     test "skips test and custom environments by default" do
       System.put_env(@name, "secret")
       assert load(:test, {@name, :example, [:token]}) == []
-      assert load(:staging, {@name, :example, [:token]}) == []
+      assert load(:demo, {@name, :example, [:token]}) == []
     end
 
     test "supports explicit test and custom environments" do
