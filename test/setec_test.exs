@@ -2,37 +2,27 @@ defmodule SecretLoader.SetecTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO
+  import SecretLoader.Case
 
   @name "SECRET_LOADER_SETEC_TEST"
   @other "SECRET_LOADER_SETEC_OTHER"
-  @spec_tuple {@name, :example, [:token]}
+  @secret {@name, :example, [:token]}
 
   setup do
-    variables = [
+    isolate_env([
       "CREDENTIALS_DIRECTORY",
       "SETEC_SERVER",
+      "SETEC_PREFIX",
       "RUNTIME_DIRECTORY",
       @name,
       "#{@name}_FILE",
       @other,
       "#{@other}_FILE"
-    ]
-
-    original = Map.new(variables, &{&1, System.get_env(&1)})
-    Enum.each(variables, &System.delete_env/1)
-
-    on_exit(fn ->
-      Enum.each(original, fn
-        {name, nil} -> System.delete_env(name)
-        {name, value} -> System.put_env(name, value)
-      end)
-    end)
-
-    :ok
+    ])
   end
 
   test "setec is disabled unless explicitly configured" do
-    assert SecretLoader.prefetch([@spec_tuple]) == [@spec_tuple]
+    assert SecretLoader.prefetch([@secret]) == [@secret]
     assert SecretLoader.get_secret(@name) == nil
   end
 
@@ -45,6 +35,13 @@ defmodule SecretLoader.SetecTest do
 
     assert headers["sec-x-tailscale-no-browsers"] == "setec"
     assert headers["content-type"] == "application/json"
+  end
+
+  test "SETEC_PREFIX replaces the environment as the name's prefix" do
+    server(fn _ -> value_response("remote") end)
+    System.put_env("SETEC_PREFIX", "app/")
+    assert load(:prod) == [example: [token: "remote"]]
+    assert_received {:request, %{"Name" => "app/secret_loader_setec_test"}, _}
   end
 
   @tag :tmp_dir
@@ -70,16 +67,17 @@ defmodule SecretLoader.SetecTest do
     server(fn _ -> value_response("cached") end)
 
     specs = [
-      @spec_tuple,
+      @secret,
       {@name, :other_app, [:token]},
       {@other, :example, [:other], load_in: [:dev]}
     ]
 
-    config = evaluate(:prod, """
-    secrets = #{inspect(specs)}
-    ^secrets = SecretLoader.prefetch(secrets)
-    Enum.each(secrets, &SecretLoader.load/1)
-    """)
+    config =
+      evaluate(:prod, """
+      secrets = #{inspect(specs)}
+      ^secrets = SecretLoader.prefetch(secrets)
+      Enum.each(secrets, &SecretLoader.load/1)
+      """)
 
     assert config[:example][:token] == "cached"
     assert config[:other_app][:token] == "cached"
@@ -131,11 +129,13 @@ defmodule SecretLoader.SetecTest do
       receive do: (:respond -> value_response("secret"))
     end)
 
-    task = Task.async(fn ->
-      evaluate(:prod, """
-      SecretLoader.prefetch([#{inspect(@spec_tuple)}, #{inspect({@other, :example, [:other]})}])
-      """)
-    end)
+    task =
+      Task.async(fn ->
+        evaluate(:prod, """
+        SecretLoader.prefetch([#{inspect(@secret)}, #{inspect({@other, :example, [:other]})}])
+        :ok
+        """)
+      end)
 
     # Neither request can finish until both have reached the server.
     assert_receive {:waiting, first}, 5_000
@@ -150,9 +150,10 @@ defmodule SecretLoader.SetecTest do
     server(fn _ -> value_response(" PEM contents\n") end)
     System.put_env("RUNTIME_DIRECTORY", dir)
 
-    config = evaluate(:prod, """
-    SecretLoader.load({#{inspect(@name)}, :example, [:path], as: :path})
-    """)
+    config =
+      evaluate(:prod, """
+      SecretLoader.load({#{inspect(@name)}, :example, [:path], as: :path})
+      """)
 
     path = config[:example][:path]
     assert String.starts_with?(path, dir <> "/")
@@ -164,9 +165,10 @@ defmodule SecretLoader.SetecTest do
   test "path mode falls back to the temporary directory" do
     server(fn _ -> value_response("secret") end)
 
-    config = evaluate(:prod, """
-    SecretLoader.load({#{inspect(@name)}, :example, [:path], as: :path})
-    """)
+    config =
+      evaluate(:prod, """
+      SecretLoader.load({#{inspect(@name)}, :example, [:path], as: :path})
+      """)
 
     path = config[:example][:path]
     on_exit(fn -> File.rm_rf!(Path.dirname(path)) end)
@@ -192,8 +194,7 @@ defmodule SecretLoader.SetecTest do
 
   test "unreachable servers yield missing secrets" do
     # Reserve an ephemeral port and close it, rather than assuming a fixed port is free.
-    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-    {:ok, port} = :inet.port(socket)
+    {socket, port} = listen()
     :gen_tcp.close(socket)
     System.put_env("SETEC_SERVER", "http://127.0.0.1:#{port}")
     warning = capture_io(:stderr, fn -> assert load(:prod) == [] end)
@@ -201,11 +202,11 @@ defmodule SecretLoader.SetecTest do
   end
 
   defp load(env, opts \\ []) do
-    prefetch = if opts[:prefetch], do: "SecretLoader.prefetch([#{inspect(@spec_tuple)}])", else: ""
-    evaluate(env, prefetch <> "\nSecretLoader.load(#{inspect(@spec_tuple)})")
-  end
+    prefetch =
+      if opts[:prefetch], do: "SecretLoader.prefetch([#{inspect(@secret)}])", else: ""
 
-  defp evaluate(env, code), do: Config.Reader.eval!("runtime.exs", code, env: env)
+    evaluate(env, prefetch <> "\nSecretLoader.load(#{inspect(@secret)})")
+  end
 
   defp value_response(value), do: {200, JSON.encode!(%{"Value" => Base.encode64(value)})}
 
@@ -213,8 +214,7 @@ defmodule SecretLoader.SetecTest do
   # or runtime/test dependencies. Every acceptor and handler is supervised.
   defp server(respond) do
     parent = self()
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-    {:ok, port} = :inet.port(listener)
+    {listener, port} = listen()
     supervisor = start_supervised!({Task.Supervisor, []}, id: make_ref())
     on_exit(fn -> :gen_tcp.close(listener) end)
 
@@ -225,13 +225,22 @@ defmodule SecretLoader.SetecTest do
     System.put_env("SETEC_SERVER", "http://127.0.0.1:#{port}/")
   end
 
+  defp listen do
+    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+    {socket, port}
+  end
+
   defp accept(listener, supervisor, parent, respond) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
         Task.Supervisor.start_child(supervisor, fn ->
           try do
             :ok = :inet.setopts(socket, packet: :http_bin)
-            {:ok, {:http_request, :POST, {:abs_path, "/api/get"}, _}} = :gen_tcp.recv(socket, 0, 5_000)
+
+            {:ok, {:http_request, :POST, {:abs_path, "/api/get"}, _}} =
+              :gen_tcp.recv(socket, 0, 5_000)
+
             headers = read_headers(socket, %{})
             :ok = :inet.setopts(socket, packet: :raw)
             length = String.to_integer(headers["content-length"])
@@ -261,7 +270,9 @@ defmodule SecretLoader.SetecTest do
 
   defp read_headers(socket, headers) do
     case :gen_tcp.recv(socket, 0, 5_000) do
-      {:ok, :http_eoh} -> headers
+      {:ok, :http_eoh} ->
+        headers
+
       {:ok, {:http_header, _, key, _, value}} ->
         read_headers(socket, Map.put(headers, String.downcase(to_string(key)), value))
     end

@@ -7,14 +7,15 @@ defmodule SecretLoader do
     1. A regular file named `String.downcase(name)` in `CREDENTIALS_DIRECTORY`.
     2. The file named by the `NAME_FILE` environment variable.
     3. The `NAME` environment variable itself.
-    4. setec, when `SETEC_SERVER` is set, using `<config_env>/<lowercased name>`.
+    4. setec, when `SETEC_SERVER` is set, using `<prefix><lowercased name>`. The
+       prefix is `SETEC_PREFIX`, defaulting to `<config_env>/`.
 
   The first available source wins, even if its value is empty. File read errors
   are raised rather than falling back to a lower-priority source.
 
   Use `get_secret/2` anywhere, or `load/1` inside `config/runtime.exs` to write
-  nested application configuration. setec access requires Config evaluation to
-  determine the environment. There are no third-party runtime dependencies and
+  nested application configuration. setec access requires Config evaluation
+  unless `SETEC_PREFIX` is set. There are no third-party runtime dependencies and
   Mix is not required in releases.
 
   See [systemd credentials](https://systemd.io/CREDENTIALS/) for details on
@@ -57,11 +58,7 @@ defmodule SecretLoader do
       raise ArgumentError, "expected :as to be :value or :path"
     end
 
-    value = local_secret(name, mode) || setec_secret(name, mode)
-
-    # Newlines in authentication headers can cause HTTP clients to expose
-    # secrets in error messages. Trim values, but never modify file paths.
-    if value && mode == :value, do: String.trim(value), else: value
+    resolve(local_source(name) || setec_source(name), mode)
   end
 
   @doc """
@@ -99,16 +96,15 @@ defmodule SecretLoader do
   def load(secret) do
     {name, app, keys, opts} = normalize(secret)
     opts = options(opts)
+    env = config_env()
 
-    if config_env() in opts[:load_in] do
+    if env in opts[:load_in] do
       case get_secret(name, as: opts[:as]) do
         val when val in ["", nil] ->
-          if config_env() in Keyword.get(opts, :required_in, []) do
-            raise "Secret missing: #{name}"
-          end
+          if env in opts[:required_in], do: raise("Secret missing: #{name}")
 
         value ->
-          Config.config(app, keys_to_nested_keyword_list(keys, value))
+          Config.config(app, List.foldr(keys, value, &[{&1, &2}]))
       end
     end
 
@@ -123,14 +119,15 @@ defmodule SecretLoader do
   only once. Up to eight requests run concurrently.
 
   Results, including missing secrets, are cached in the calling process, scoped
-  to the server and Config environment. Call `load/1` in the same process to use
+  to the server and prefix. Call `load/1` in the same process to use
   the cache. Calling `prefetch/1` again refreshes eligible entries. Without
   `SETEC_SERVER`, this is a no-op and does not require Config evaluation.
   """
   @spec prefetch([secret_spec()]) :: [secret_spec()]
   def prefetch(secrets) do
-    if server = System.get_env("SETEC_SERVER") do
+    if context = setec_context() do
       env = config_env()
+      ensure_setec_client()
 
       for secret <- secrets,
           {name, _app, _keys, opts} = normalize(secret),
@@ -138,13 +135,13 @@ defmodule SecretLoader do
           uniq: true do
         name
       end
-      |> Enum.reject(&local_secret(&1, :path))
-      |> Task.async_stream(&{&1, setec_fetch(server, "#{env}/#{String.downcase(&1)}")},
+      |> Enum.reject(&local_source/1)
+      |> Task.async_stream(&{&1, setec_fetch(context, &1)},
         max_concurrency: 8,
         timeout: :infinity
       )
       |> Enum.each(fn {:ok, {name, value}} ->
-        Process.put({__MODULE__, server, env, name}, value)
+        Process.put(cache_key(context, name), value)
       end)
     end
 
@@ -155,52 +152,74 @@ defmodule SecretLoader do
   defp normalize({_name, _app, _keys, _opts} = secret), do: secret
 
   defp options(opts) do
-    Keyword.validate!(opts, [:required_in, as: :value, load_in: [:dev, :prod, :demo]])
+    Keyword.validate!(opts, as: :value, load_in: [:dev, :prod, :demo], required_in: [])
   end
 
-  defp local_secret(name, mode) do
+  # Source discovery is mode-agnostic; `resolve/2` applies the mode once.
+  defp local_source(name) do
     cond do
-      path = path_from_credentials_dir(String.downcase(name)) -> file_value(path, mode)
-      path = System.get_env("#{name}_FILE") -> file_value(path, mode)
-      value = System.get_env(name) -> value
+      path = path_from_credentials_dir(String.downcase(name)) -> {:file, path}
+      path = System.get_env("#{name}_FILE") -> {:file, path}
+      value = System.get_env(name) -> {:env, value}
       true -> nil
     end
   end
 
-  defp setec_value(name) do
-    if server = System.get_env("SETEC_SERVER") do
-      env = config_env()
+  defp setec_source(name) do
+    if context = setec_context() do
+      value =
+        case Process.get(cache_key(context, name), :miss) do
+          :miss ->
+            ensure_setec_client()
+            setec_fetch(context, name)
 
-      case Process.get({__MODULE__, server, env, name}, :miss) do
-        :miss -> setec_fetch(server, "#{env}/#{String.downcase(name)}")
-        value -> value
-      end
+          value ->
+            value
+        end
+
+      if value, do: {:remote, value}
     end
   end
 
-  defp setec_secret(name, :value), do: setec_value(name)
+  defp resolve(nil, _mode), do: nil
 
-  defp setec_secret(name, :path) do
-    if value = setec_value(name) do
-      root = System.get_env("RUNTIME_DIRECTORY") || System.tmp_dir!()
-      suffix = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-      directory = Path.join(root, "secret-loader-#{suffix}")
-      File.mkdir!(directory)
-      File.chmod!(directory, 0o700)
-      path = Path.join(directory, "secret")
+  # Newlines in authentication headers can cause HTTP clients to expose
+  # secrets in error messages. Trim values, but never modify file paths.
+  defp resolve(source, :value), do: source |> contents() |> String.trim()
+  defp resolve({:remote, value}, :path), do: materialize(value)
+  defp resolve({_source, path}, :path), do: path
 
-      # Never follow a predictable filename or expose contents before chmod.
-      File.open!(path, [:write, :binary, :exclusive], fn file ->
-        File.chmod!(path, 0o600)
-        :ok = IO.binwrite(file, value)
-      end)
+  defp contents({:file, path}), do: File.read!(path)
+  defp contents({_source, value}), do: value
 
-      path
-    end
+  defp materialize(value) do
+    root = System.get_env("RUNTIME_DIRECTORY") || System.tmp_dir!()
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+    directory = Path.join(root, "secret-loader-#{suffix}")
+    File.mkdir!(directory)
+    File.chmod!(directory, 0o700)
+    path = Path.join(directory, "secret")
+
+    # Never follow a predictable filename or expose contents before chmod.
+    File.open!(path, [:write, :binary, :exclusive], fn file ->
+      File.chmod!(path, 0o600)
+      :ok = IO.binwrite(file, value)
+    end)
+
+    path
   end
 
-  defp setec_fetch(server, secret) do
-    client = setec_client()
+  defp setec_context do
+    if server = System.get_env("SETEC_SERVER"),
+      do: {server, System.get_env("SETEC_PREFIX") || "#{config_env()}/"}
+  end
+
+  defp setec_name({_server, prefix}, name), do: prefix <> String.downcase(name)
+
+  defp cache_key({server, prefix}, name), do: {__MODULE__, server, prefix, name}
+
+  defp setec_fetch({server, _env} = context, name) do
+    secret = setec_name(context, name)
 
     request =
       {String.to_charlist(String.trim_trailing(server, "/") <> "/api/get"),
@@ -220,7 +239,7 @@ defmodule SecretLoader do
       ]
     ]
 
-    case :httpc.request(:post, request, http_options, [body_format: :binary], client) do
+    case :httpc.request(:post, request, http_options, [body_format: :binary], __MODULE__) do
       {:ok, {{_, 200, _}, _headers, body}} ->
         with {:ok, %{"Value" => encoded}} when is_binary(encoded) <- JSON.decode(body),
              {:ok, value} <- Base.decode64(encoded) do
@@ -245,10 +264,10 @@ defmodule SecretLoader do
     end
   end
 
-  defp setec_client do
-    # Runtime configuration runs before the application's dependencies start.
-    {:ok, _} = Application.ensure_all_started(:inets)
-    {:ok, _} = Application.ensure_all_started(:ssl)
+  # Runtime configuration runs before the application's dependencies start.
+  # Called once per prefetch batch or cache miss rather than per request.
+  defp ensure_setec_client do
+    {:ok, _} = Application.ensure_all_started([:inets, :ssl])
 
     case :inets.start(:httpc, profile: __MODULE__) do
       {:ok, _} -> :ok
@@ -256,7 +275,6 @@ defmodule SecretLoader do
     end
 
     :ok = :httpc.set_options([max_sessions: 8], __MODULE__)
-    __MODULE__
   end
 
   defp path_from_credentials_dir(name) do
@@ -264,14 +282,5 @@ defmodule SecretLoader do
       path = Path.join(directory, name)
       if File.regular?(path), do: path
     end
-  end
-
-  defp file_value(path, :path), do: path
-  defp file_value(path, :value), do: File.read!(path)
-
-  defp keys_to_nested_keyword_list([key], value), do: [{key, value}]
-
-  defp keys_to_nested_keyword_list([key | keys], value) do
-    [{key, keys_to_nested_keyword_list(keys, value)}]
   end
 end

@@ -6,6 +6,7 @@ defmodule SecretLoader.MixProject do
       app: :secret_loader,
       version: "0.1.0",
       elixir: "~> 1.18",
+      elixirc_paths: elixirc_paths(Mix.env()),
       description:
         "Load runtime secrets from systemd credentials, files, environment variables, and setec.",
       package: package(),
@@ -15,6 +16,9 @@ defmodule SecretLoader.MixProject do
   end
 
   def application, do: [extra_applications: [:inets, :ssl, :crypto]]
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [

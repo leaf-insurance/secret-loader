@@ -26,7 +26,8 @@ For `API_TOKEN`, sources are checked in this order:
 1. A regular file at `$CREDENTIALS_DIRECTORY/api_token`.
 2. The file named by `$API_TOKEN_FILE`.
 3. The value of `$API_TOKEN`.
-4. setec, if `SETEC_SERVER` is set, at `<config_env>/api_token`.
+4. setec, if `SETEC_SERVER` is set, at `<prefix>api_token`, where the prefix is
+   `SETEC_PREFIX`, defaulting to `<config_env>/`.
 
 The first available source wins. Missing secrets return `nil`; empty sources do
 not fall back to another source. Values have leading and trailing whitespace
@@ -76,7 +77,7 @@ original loader's behavior, including its `:demo` environment.
 `config.exs`, since dependencies may not yet be compiled there. Environments come
 from `Config.config_env/0`; Mix and a running SecretLoader application are not
 needed in releases. Local lookups with `get_secret/2` can be called independently
-of Config; setec lookups need Config evaluation to determine the environment.
+of Config; setec lookups need Config evaluation unless `SETEC_PREFIX` is set.
 
 ## systemd example
 
@@ -92,7 +93,7 @@ the lowercase `api_token` credential. See the
 ## setec
 
 Set `SETEC_SERVER` to your [setec](https://github.com/tailscale/setec) server URL.
-The loader POSTs to `/api/get` with `Name: "<config_env>/<lowercased name>"` and
+The loader POSTs to `/api/get` with `Name: "<prefix><lowercased name>"` and
 `Version: 0`, includes the `Sec-X-Tailscale-No-Browsers: setec` header, and decodes
 the base64 `Value`. Authentication is via tailnet identity, not a token. Local
 sources always override setec, including empty local values. HTTPS verifies the
@@ -100,7 +101,7 @@ server certificate and hostname, and redirects are not followed.
 
 `prefetch/1` returns its input unchanged and fetches eligible, non-local names
 once each, with at most eight concurrent requests. Results (including `nil`) are
-cached in the calling process by server and environment. Call `load/1` in that
+cached in the calling process by server and prefix. Call `load/1` in that
 same process. Another prefetch refreshes eligible entries. Without `SETEC_SERVER`,
 prefetching is a no-op. Standalone, non-prefetched lookups are not cached.
 
