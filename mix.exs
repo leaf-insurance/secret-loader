@@ -10,7 +10,7 @@ defmodule SecretLoader.MixProject do
       description:
         "Load runtime secrets from systemd credentials, files, environment variables, and setec.",
       package: package(),
-      source_url: "https://github.com/leaf-insurance/secret_loader",
+      source_url: "https://github.com/leaf-insurance/secret-loader",
       docs: [main: "readme", extras: ["README.md", "CHANGELOG.md"]],
       deps: deps()
     ]
@@ -30,7 +30,7 @@ defmodule SecretLoader.MixProject do
   defp package do
     [
       licenses: ["MIT"],
-      links: %{"GitHub" => "https://github.com/leaf-insurance/secret_loader"},
+      links: %{"GitHub" => "https://github.com/leaf-insurance/secret-loader"},
       files: ["lib", "mix.exs", ".formatter.exs", "README.md", "LICENSE", "CHANGELOG.md"]
     ]
   end
